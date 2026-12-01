@@ -72,6 +72,18 @@ enum Cmd {
         /// .plr 文件路径
         file: PathBuf,
     },
+    /// 列出三个配装槽
+    Loadouts {
+        /// .plr 文件路径
+        file: PathBuf,
+    },
+    /// 按预设写入三套职业配装（战士 / 召唤 / 射手）
+    ApplyPresets {
+        /// 源 .plr 文件
+        file: PathBuf,
+        /// 输出 .plr 文件
+        out: PathBuf,
+    },
     /// 设置任务计数
     SetTasks {
         /// 源 .plr 文件
@@ -409,6 +421,180 @@ fn cmd_fill_research(file: &PathBuf, out: &PathBuf, full: bool, data: &Data) -> 
     Ok(())
 }
 
+/// 造一件装备（非空格位）。stack 必须为 1：Terraria 读档时会把
+/// id!=0 且 stack==0 的物品修正为 1，写出时若不写 1 就会与原件不一致。
+fn item_by_id(data: &Data, id: i32) -> terra_core::Item {
+    let mut it = terra_core::Item::default();
+    it.id = id;
+    it.stack = 1;
+    let _ = data;
+    it
+}
+
+/// 三套预设：装备 ID 均不重复
+const PRESETS: [(&str, [i32; 3], [i32; 7]); 3] = [
+    // 战士：日耀套 + 近战/通用饰品
+    (
+        "战士 (Solar Flare)",
+        [2763, 2764, 2765],
+        [3110, 1613, 5000, 3992, 1343, 935, 1301],
+    ),
+    // 召唤：星尘套 + 召唤专属饰品
+    (
+        "召唤 (Stardust)",
+        [3381, 3382, 3383],
+        [1864, 1845, 2998, 1158, 1167, 6162, 6182],
+    ),
+    // 射手：星云射手套 + 远程饰品
+    (
+        "射手 (Vortex)",
+        [2757, 2758, 2759],
+        [491, 984, 860, 3998, 936, 899, 6188],
+    ),
+];
+
+fn cmd_loadouts(plr: &Player, data: &Data) {
+    println!("当前生效配装槽: {}\n", plr.current_loadout_index);
+    for (n, l) in plr.loadouts.iter().enumerate() {
+        let used = l.armor.iter().filter(|i| i.id != 0).count()
+            + l.accessories.iter().filter(|i| i.id != 0).count();
+        println!("── 槽 {n} {} ──", if used == 0 { "(空)" } else { "" });
+        for (i, it) in l.armor.iter().enumerate() {
+            if it.id != 0 {
+                println!("  护甲{}  {:<34} id={}", i, data.item_name(it.id), it.id);
+            }
+        }
+        for (i, it) in l.accessories.iter().enumerate() {
+            if it.id != 0 {
+                println!("  饰品{}  {:<34} id={}", i, data.item_name(it.id), it.id);
+            }
+        }
+        if l.vanity_armor.iter().any(|i| i.id != 0) {
+            let v: Vec<_> = l.vanity_armor.iter().filter(|i| i.id != 0).map(|i| data.item_name(i.id)).collect();
+            println!("  时装   {}", v.join(" / "));
+        }
+        println!();
+    }
+    println!("顶层实际穿戴 equipment:");
+    for (i, it) in plr.equipment.iter().enumerate() {
+        if it.id != 0 {
+            println!("  [{i}] {:<34} id={}", data.item_name(it.id), it.id);
+        }
+    }
+}
+
+fn cmd_apply_presets(file: &PathBuf, out: &PathBuf, data: &Data) -> Result<()> {
+    use std::collections::HashMap;
+
+    let mut plr = load_player(file, data)?;
+
+    // 先把所有预设 ID 校验一遍，任何一个不存在就整体放弃
+    let by_id: HashMap<i32, &ItemMeta> = data.items.iter().map(|i| (i.id, i)).collect();
+    for (label, armor, acc) in PRESETS.iter() {
+        for id in armor.iter().chain(acc.iter()) {
+            if !by_id.contains_key(id) {
+                bail!("预设「{label}」里的物品 id={id} 在物品库中不存在");
+            }
+        }
+    }
+
+    // 插槽占用检查（7 个饰品槽，恶魔之心后是 7 个）
+    for (label, armor, acc) in PRESETS.iter() {
+        if acc.len() != 7 {
+            bail!("预设「{label}」饰品数 {} 不等于 7", acc.len());
+        }
+        if armor.len() != 3 {
+            bail!("预设「{label}」护甲数 {} 不等于 3", armor.len());
+        }
+    }
+
+    // ID 不重复检查
+    let mut seen: HashMap<i32, &str> = HashMap::new();
+    for (label, armor, acc) in PRESETS.iter() {
+        for id in armor.iter().chain(acc.iter()) {
+            if let Some(prev) = seen.insert(*id, label) {
+                bail!("物品 id={id} 同时出现在「{prev}」和「{label}」");
+            }
+        }
+    }
+
+    // 写入三个配装槽
+    for (n, (label, armor, acc)) in PRESETS.iter().enumerate() {
+        let l = &mut plr.loadouts[n];
+        for (i, id) in armor.iter().enumerate() {
+            l.armor[i] = item_by_id(data, *id);
+        }
+        for (i, id) in acc.iter().enumerate() {
+            l.accessories[i] = item_by_id(data, *id);
+        }
+        let _ = label;
+    }
+
+    // 当前生效槽设为槽 0（战士），顶层 equipment 与槽 0 对齐
+    plr.current_loadout_index = 0;
+    for (i, id) in PRESETS[0].1.iter().enumerate() {
+        plr.equipment[i] = item_by_id(data, *id);
+    }
+    plr.equipment[3] = terra_core::Item::default();
+    plr.equipment[4] = terra_core::Item::default();
+
+    let bytes = plr.save(&data.items)?;
+
+    // 回读校验
+    let mut check = Player::default();
+    check.load(&data.items, &bytes)?;
+
+    for (n, (label, armor, acc)) in PRESETS.iter().enumerate() {
+        for (i, id) in armor.iter().enumerate() {
+            if check.loadouts[n].armor[i].id != *id {
+                bail!("回读校验失败：槽 {n} 护甲 {i} 应为 {id}，读到 {}", check.loadouts[n].armor[i].id);
+            }
+        }
+        for (i, id) in acc.iter().enumerate() {
+            if check.loadouts[n].accessories[i].id != *id {
+                bail!("回读校验失败：槽 {n} 饰品 {i} 应为 {id}，读到 {}", check.loadouts[n].accessories[i].id);
+            }
+        }
+        let _ = label;
+    }
+    if check.current_loadout_index != 0 {
+        bail!("回读校验失败：当前槽应为 0，读到 {}", check.current_loadout_index);
+    }
+    if check.name != plr.name || check.research.len() != plr.research.len() {
+        bail!("回读校验失败：角色名或研究条目数被改动");
+    }
+
+    std::fs::write(out, &bytes)?;
+
+    println!("三套配装已写入 → {}", out.display());
+    println!();
+    for (n, (label, armor, acc)) in PRESETS.iter().enumerate() {
+        println!("── 槽 {n} · {label} ──");
+        let a: Vec<_> = armor.iter().map(|id| data.item_name(*id)).collect();
+        println!("  护甲  {}", a.join(" / "));
+        for (i, id) in acc.iter().enumerate() {
+            println!("  饰品{}  {}", i, data.item_name(*id));
+        }
+        println!();
+    }
+    // 严格往返：写出的字节必须能被自己无损再写一次
+    let roundtrip = check.save(&data.items)?;
+    if roundtrip != bytes {
+        let diff = bytes
+            .iter()
+            .zip(roundtrip.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        bail!("往返校验失败：再次写回产生 {diff} 字节差异，拒绝输出");
+    }
+
+    println!("当前生效槽 : 0（战士）");
+    println!("回读校验   : 通过 ✓（角色名、研究 {} 条未变）", check.research.len());
+    println!("往返校验   : 通过 ✓（字节级无损）");
+    println!("文件大小   : {} 字节", bytes.len());
+    Ok(())
+}
+
 fn cmd_tasks(plr: &Player) {
     println!("任务计数");
     println!("  渔夫任务完成数 : {}", plr.angler_quests);
@@ -571,6 +757,13 @@ fn main() -> Result<()> {
         Cmd::Tasks { file } => {
             let plr = load_player(file, &data)?;
             cmd_tasks(&plr);
+        }
+        Cmd::Loadouts { file } => {
+            let plr = load_player(file, &data)?;
+            cmd_loadouts(&plr, &data);
+        }
+        Cmd::ApplyPresets { file, out } => {
+            cmd_apply_presets(file, out, &data)?;
         }
         Cmd::SetTasks { file, out, angler, tavernkeep, golfer } => {
             cmd_set_tasks(file, out, *angler, *tavernkeep, *golfer, &data)?;

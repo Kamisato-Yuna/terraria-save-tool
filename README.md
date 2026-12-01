@@ -41,6 +41,9 @@ plr fill-research <源> <输出> [--full]     # 补满研究（--full 含从未�
 plr tasks    <角色.plr>                    # 任务计数
 plr set-tasks <源> <输出> [--angler N] [--tavernkeep N] [--golfer N]
 
+plr loadouts <角色.plr>                    # 三个配装槽内容
+plr apply-presets <源> <输出>              # 写入战士/召唤/射手三套预设
+
 plr rename   <源> "新名字" <输出>           # 复制并改名
 ```
 
