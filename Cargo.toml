@@ -1,0 +1,18 @@
+[package]
+name = "terraria-save-tool"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Read and inspect Terraria 1.4.6+ player (.plr) save files"
+license = "MIT"
+authors = ["Yuna Kamisato"]
+
+[[bin]]
+name = "plr"
+path = "src/main.rs"
+
+[dependencies]
+terra-core = { path = "vendor/terra-core" }
+anyhow = "1.0"
+serde_json = "1.0"
+clap = { version = "4.5", features = ["derive"] }
