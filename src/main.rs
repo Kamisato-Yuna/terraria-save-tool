@@ -72,10 +72,50 @@ enum Cmd {
         /// .plr 文件路径
         file: PathBuf,
     },
-    /// 列出三个配装槽
+    /// 列出三个配装槽 + 宠物/坐骑槽
     Loadouts {
         /// .plr 文件路径
         file: PathBuf,
+    },
+    /// 设置宠物 / 光源宠物 / 矿车 / 坐骑 / 钩爪槽
+    SetPets {
+        /// 源 .plr 文件
+        file: PathBuf,
+        /// 输出 .plr 文件
+        out: PathBuf,
+        #[arg(long)]
+        pet: Option<i32>,
+        #[arg(long)]
+        light: Option<i32>,
+        #[arg(long)]
+        cart: Option<i32>,
+        #[arg(long)]
+        mount: Option<i32>,
+        #[arg(long)]
+        hook: Option<i32>,
+    },
+    /// 往物品栏空位追加物品
+    AddItems {
+        /// 源 .plr 文件
+        file: PathBuf,
+        /// 输出 .plr 文件
+        out: PathBuf,
+        /// 物品 ID，可重复
+        #[arg(long = "id")]
+        ids: Vec<i32>,
+        /// 每个物品的数量
+        #[arg(long, default_value_t = 1)]
+        stack: i32,
+    },
+    /// 设置四个弹药槽
+    SetAmmo {
+        /// 源 .plr 文件
+        file: PathBuf,
+        /// 输出 .plr 文件
+        out: PathBuf,
+        /// 弹药槽 1..4 的物品 ID，按顺序填
+        #[arg(long = "id")]
+        ids: Vec<i32>,
     },
     /// 按预设写入三套职业配装（战士 / 召唤 / 射手）
     ApplyPresets {
@@ -453,6 +493,158 @@ const PRESETS: [(&str, [i32; 3], [i32; 7]); 3] = [
     ),
 ];
 
+/// 统一的写出 + 校验流程：回读、往返、输出
+fn save_checked(
+    plr: &Player,
+    out: &PathBuf,
+    data: &Data,
+    guard: impl Fn(&Player) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let bytes = plr.save(&data.items)?;
+
+    let mut check = Player::default();
+    check.load(&data.items, &bytes)?;
+
+    if check.name != plr.name {
+        bail!("回读校验失败：角色名变化");
+    }
+    if check.research.len() != plr.research.len() {
+        bail!("回读校验失败：研究条目数变化");
+    }
+    guard(&check)?;
+
+    let roundtrip = check.save(&data.items)?;
+    if roundtrip != bytes {
+        let diff = bytes.iter().zip(roundtrip.iter()).filter(|(a, b)| a != b).count();
+        bail!("往返校验失败：再次写回产生 {diff} 字节差异，拒绝输出");
+    }
+
+    std::fs::write(out, &bytes)?;
+    println!("往返校验 : 通过 ✓（字节级无损）");
+    println!("输出     : {}（{} 字节）", out.display(), bytes.len());
+    Ok(bytes)
+}
+
+fn cmd_set_pets(file: &PathBuf, out: &PathBuf, ids: [Option<i32>; 5], data: &Data) -> Result<()> {
+    const LABELS: [&str; 5] = ["宠物", "光源宠物", "矿车", "坐骑", "钩爪"];
+    if ids.iter().all(|v| v.is_none()) {
+        bail!("至少指定一个槽：--pet / --light / --cart / --mount / --hook");
+    }
+
+    let mut plr = load_player(file, data)?;
+    let before: [i32; 5] = std::array::from_fn(|i| plr.equipment[i].id);
+
+    for (i, id) in ids.iter().enumerate() {
+        if let Some(v) = id {
+            if *v < 0 {
+                bail!("{} 槽的 id 不能为负", LABELS[i]);
+            }
+            plr.equipment[i] = if *v == 0 {
+                terra_core::Item::default()
+            } else {
+                item_by_id(data, *v)
+            };
+        }
+    }
+
+    let want: [i32; 5] = std::array::from_fn(|i| plr.equipment[i].id);
+    println!("槽位调整：");
+    for (i, l) in LABELS.iter().enumerate() {
+        if ids[i].is_some() {
+            println!("  {l:<8} {} → {}", before[i], want[i]);
+        }
+    }
+
+    save_checked(&plr, out, data, |c| {
+        for (i, w) in want.iter().enumerate() {
+            if c.equipment[i].id != *w {
+                bail!("回读校验失败：{} 槽应为 {}，读到 {}", LABELS[i], w, c.equipment[i].id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn cmd_add_items(
+    file: &PathBuf,
+    out: &PathBuf,
+    ids: &[i32],
+    stack: i32,
+    data: &Data,
+) -> Result<()> {
+    if ids.is_empty() {
+        bail!("至少指定一个 --id");
+    }
+
+    let mut plr = load_player(file, data)?;
+    let mut placed: Vec<(usize, i32)> = Vec::new();
+
+    for id in ids {
+        let slot = plr
+            .inventory
+            .iter()
+            .position(|i| i.id == 0)
+            .ok_or_else(|| anyhow::anyhow!("物品栏已满，放不下 id={id}"))?;
+        let mut it = item_by_id(data, *id);
+        it.stack = stack.max(1);
+        plr.inventory[slot] = it;
+        placed.push((slot, *id));
+    }
+
+    println!("放入物品栏：");
+    for (slot, id) in &placed {
+        println!("  [{slot:2}] {:<34} id={id} x{stack}", data.item_name(*id));
+    }
+
+    save_checked(&plr, out, data, |c| {
+        for (slot, id) in &placed {
+            if c.inventory[*slot].id != *id {
+                bail!("回读校验失败：槽 {slot} 应为 {id}，读到 {}", c.inventory[*slot].id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn cmd_set_ammo(file: &PathBuf, out: &PathBuf, ids: &[i32], data: &Data) -> Result<()> {
+    if ids.is_empty() || ids.len() > 4 {
+        bail!("--id 需要 1..=4 个");
+    }
+
+    let mut plr = load_player(file, data)?;
+    let before: [i32; 4] = std::array::from_fn(|i| plr.ammo[i].id);
+
+    for (i, id) in ids.iter().enumerate() {
+        plr.ammo[i] = if *id == 0 {
+            terra_core::Item::default()
+        } else {
+            let it = item_by_id(data, *id);
+            it
+        };
+    }
+    // 没指定的槽保持不变
+
+    println!("弹药槽：");
+    for i in 0..4 {
+        let now = plr.ammo[i].id;
+        let mark = if before[i] != now { " ←" } else { "" };
+        let nm = if now == 0 { "(空)".to_string() } else { data.item_name(now).to_string() };
+        println!("  [{i}] {nm:<34}{mark}");
+    }
+
+    save_checked(&plr, out, data, |c| {
+        for (i, id) in ids.iter().enumerate() {
+            if c.ammo[i].id != *id {
+                bail!("回读校验失败：弹药槽 {i} 应为 {id}，读到 {}", c.ammo[i].id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn cmd_loadouts(plr: &Player, data: &Data) {
     println!("当前生效配装槽: {}\n", plr.current_loadout_index);
     for (n, l) in plr.loadouts.iter().enumerate() {
@@ -475,11 +667,17 @@ fn cmd_loadouts(plr: &Player, data: &Data) {
         }
         println!();
     }
-    println!("顶层实际穿戴 equipment:");
+    const PET_LABELS: [&str; 5] = ["宠物", "光源宠物", "矿车", "坐骑", "钩爪"];
+    println!("宠物/坐骑槽 equipment:");
     for (i, it) in plr.equipment.iter().enumerate() {
-        if it.id != 0 {
-            println!("  [{i}] {:<34} id={}", data.item_name(it.id), it.id);
-        }
+        let nm = if it.id == 0 { "(空)".to_string() } else { data.item_name(it.id).to_string() };
+        println!("  [{i}] {:<8} {:<34} id={}", PET_LABELS[i], nm, it.id);
+    }
+    println!();
+    println!("弹药槽:");
+    for (i, it) in plr.ammo.iter().enumerate() {
+        let nm = if it.id == 0 { "(空)".to_string() } else { data.item_name(it.id).to_string() };
+        println!("  [{i}] {:<34} id={}", nm, it.id);
     }
 }
 
@@ -487,6 +685,9 @@ fn cmd_apply_presets(file: &PathBuf, out: &PathBuf, data: &Data) -> Result<()> {
     use std::collections::HashMap;
 
     let mut plr = load_player(file, data)?;
+
+    // 记录并守护宠物 / 光源宠物 / 矿车 / 坐骑 / 钩爪，这些不属于配装
+    let pet_slots: [i32; 5] = std::array::from_fn(|i| plr.equipment[i].id);
 
     // 先把所有预设 ID 校验一遍，任何一个不存在就整体放弃
     let by_id: HashMap<i32, &ItemMeta> = data.items.iter().map(|i| (i.id, i)).collect();
@@ -530,13 +731,10 @@ fn cmd_apply_presets(file: &PathBuf, out: &PathBuf, data: &Data) -> Result<()> {
         let _ = label;
     }
 
-    // 当前生效槽设为槽 0（战士），顶层 equipment 与槽 0 对齐
+    // 当前生效槽设为槽 0（战士）。
+    // 注意：顶层 equipment[5] 不是护甲槽，而是宠物 / 光源宠物 / 矿车 / 坐骑 / 钩爪，
+    // 护甲与饰品只存在于 loadouts，这里绝不能碰 equipment。
     plr.current_loadout_index = 0;
-    for (i, id) in PRESETS[0].1.iter().enumerate() {
-        plr.equipment[i] = item_by_id(data, *id);
-    }
-    plr.equipment[3] = terra_core::Item::default();
-    plr.equipment[4] = terra_core::Item::default();
 
     let bytes = plr.save(&data.items)?;
 
@@ -562,6 +760,15 @@ fn cmd_apply_presets(file: &PathBuf, out: &PathBuf, data: &Data) -> Result<()> {
     }
     if check.name != plr.name || check.research.len() != plr.research.len() {
         bail!("回读校验失败：角色名或研究条目数被改动");
+    }
+    for (i, want) in pet_slots.iter().enumerate() {
+        if check.equipment[i].id != *want {
+            bail!(
+                "回读校验失败：宠物/坐骑槽 {i} 被改动（{} → {}）",
+                want,
+                check.equipment[i].id
+            );
+        }
     }
 
     std::fs::write(out, &bytes)?;
@@ -764,6 +971,15 @@ fn main() -> Result<()> {
         }
         Cmd::ApplyPresets { file, out } => {
             cmd_apply_presets(file, out, &data)?;
+        }
+        Cmd::SetPets { file, out, pet, light, cart, mount, hook } => {
+            cmd_set_pets(file, out, [*pet, *light, *cart, *mount, *hook], &data)?;
+        }
+        Cmd::AddItems { file, out, ids, stack } => {
+            cmd_add_items(file, out, ids, *stack, &data)?;
+        }
+        Cmd::SetAmmo { file, out, ids } => {
+            cmd_set_ammo(file, out, ids, &data)?;
         }
         Cmd::SetTasks { file, out, angler, tavernkeep, golfer } => {
             cmd_set_tasks(file, out, *angler, *tavernkeep, *golfer, &data)?;
