@@ -107,6 +107,32 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         stack: i32,
     },
+    /// 清空指定物品栏槽位
+    ClearSlots {
+        /// 源 .plr 文件
+        file: PathBuf,
+        /// 输出 .plr 文件
+        out: PathBuf,
+        /// 要清空的槽位编号，可重复
+        #[arg(long = "slot")]
+        slots: Vec<usize>,
+    },
+    /// 往收纳箱（虚空保险库等）空位追加物品
+    AddBank {
+        /// 源 .plr 文件
+        file: PathBuf,
+        /// 输出 .plr 文件
+        out: PathBuf,
+        /// 收纳箱：vault / piggy / safe / forge
+        #[arg(long, default_value = "vault")]
+        bank: String,
+        /// 物品 ID，可重复
+        #[arg(long = "id")]
+        ids: Vec<i32>,
+        /// 每个物品的数量
+        #[arg(long, default_value_t = 1)]
+        stack: i32,
+    },
     /// 设置四个弹药槽
     SetAmmo {
         /// 源 .plr 文件
@@ -608,6 +634,144 @@ fn cmd_add_items(
     Ok(())
 }
 
+fn cmd_clear_slots(
+    file: &PathBuf,
+    out: &PathBuf,
+    slots: &[usize],
+    data: &Data,
+) -> Result<()> {
+    if slots.is_empty() {
+        bail!("至少指定一个 --slot");
+    }
+
+    let mut plr = load_player(file, data)?;
+
+    let mut cleared: Vec<(usize, i32)> = Vec::new();
+    for s in slots {
+        if *s >= plr.inventory.len() {
+            bail!("槽位 {s} 超出物品栏范围（0..{}）", plr.inventory.len() - 1);
+        }
+        if plr.inventory[*s].id == 0 {
+            continue;
+        }
+        cleared.push((*s, plr.inventory[*s].id));
+        plr.inventory[*s] = terra_core::Item::default();
+    }
+
+    if cleared.is_empty() {
+        println!("指定槽位本来就是空的，无需改动");
+        return Ok(());
+    }
+
+    println!("清空槽位：");
+    for (slot, id) in &cleared {
+        println!("  [{slot:2}] {:<34} id={id}", data.item_name(*id));
+    }
+
+    save_checked(&plr, out, data, |c| {
+        for (slot, _) in &cleared {
+            if c.inventory[*slot].id != 0 {
+                bail!("回读校验失败：槽 {slot} 应为空，读到 {}", c.inventory[*slot].id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn cmd_add_bank(
+    file: &PathBuf,
+    out: &PathBuf,
+    bank: &str,
+    ids: &[i32],
+    stack: i32,
+    data: &Data,
+) -> Result<()> {
+    if ids.is_empty() {
+        bail!("至少指定一个 --id");
+    }
+
+    let label = match bank {
+        "vault" => "虚空保险库",
+        "piggy" => "猪猪储蓄罐",
+        "safe" => "保险箱",
+        "forge" => "护卫熔炉",
+        _ => bail!("未知收纳箱：{bank}（可用 vault / piggy / safe / forge）"),
+    };
+
+    let mut plr = load_player(file, data)?;
+
+    // 目标箱体长度（四个箱体都是定长）
+    let cap = match bank {
+        "vault" => plr.void_vault.len(),
+        "piggy" => plr.piggy_bank.len(),
+        "safe" => plr.safe.len(),
+        "forge" => plr.defenders_forge.len(),
+        _ => unreachable!(),
+    };
+
+    // 先算出要占用的空槽位，避免越界
+    let mut free: Vec<usize> = Vec::new();
+    for i in 0..cap {
+        let occupied = match bank {
+            "vault" => plr.void_vault[i].id != 0,
+            "piggy" => plr.piggy_bank[i].id != 0,
+            "safe" => plr.safe[i].id != 0,
+            "forge" => plr.defenders_forge[i].id != 0,
+            _ => unreachable!(),
+        };
+        if !occupied {
+            free.push(i);
+        }
+    }
+
+    if free.len() < ids.len() {
+        bail!(
+            "{label}只剩 {} 个空位，放不下 {} 件物品",
+            free.len(),
+            ids.len()
+        );
+    }
+
+    let mut placed: Vec<(usize, i32)> = Vec::new();
+    for (k, id) in ids.iter().enumerate() {
+        let slot = free[k];
+        let mut it = item_by_id(data, *id);
+        it.stack = stack.max(1);
+
+        match bank {
+            "vault" => plr.void_vault[slot] = it,
+            "piggy" => plr.piggy_bank[slot] = it,
+            "safe" => plr.safe[slot] = it,
+            "forge" => plr.defenders_forge[slot] = it,
+            _ => unreachable!(),
+        }
+        placed.push((slot, *id));
+    }
+
+    println!("放入{label}：");
+    for (slot, id) in &placed {
+        println!("  [{slot:2}] {:<34} id={id}", data.item_name(*id));
+    }
+
+    save_checked(&plr, out, data, |c| {
+        let arr: &[terra_core::Item] = match bank {
+            "vault" => &c.void_vault,
+            "piggy" => &c.piggy_bank,
+            "safe" => &c.safe,
+            "forge" => &c.defenders_forge,
+            _ => unreachable!(),
+        };
+        for (slot, id) in &placed {
+            if arr[*slot].id != *id {
+                bail!("回读校验失败：槽 {slot} 应为 {id}，读到 {}", arr[*slot].id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn cmd_set_ammo(file: &PathBuf, out: &PathBuf, ids: &[i32], data: &Data) -> Result<()> {
     if ids.is_empty() || ids.len() > 4 {
         bail!("--id 需要 1..=4 个");
@@ -980,6 +1144,12 @@ fn main() -> Result<()> {
         }
         Cmd::SetAmmo { file, out, ids } => {
             cmd_set_ammo(file, out, ids, &data)?;
+        }
+        Cmd::AddBank { file, out, bank, ids, stack } => {
+            cmd_add_bank(file, out, bank, ids, *stack, &data)?;
+        }
+        Cmd::ClearSlots { file, out, slots } => {
+            cmd_clear_slots(file, out, slots, &data)?;
         }
         Cmd::SetTasks { file, out, angler, tavernkeep, golfer } => {
             cmd_set_tasks(file, out, *angler, *tavernkeep, *golfer, &data)?;
